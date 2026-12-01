@@ -27,7 +27,7 @@ describe('CorvinaHost', () => {
         return event;
     }
 
-    const patchWindowObjects = ({ mainWindow, iframeWindow }: { mainWindow: Window, iframeWindow: Window }): { mainWindowFromIFrame: Window, iframeWindow: Window } => {
+    const patchWindowObjects = ({ mainWindow, iframeWindow, origin = iframeUrl }: { mainWindow: Window, iframeWindow: Window, origin?: string }): { mainWindowFromIFrame: Window, iframeWindow: Window } => {
         // ensure the main window, when posting 
         const postMessageFromIframeHandler = {
             get: function (target: any, prop: any, receiver: any) {
@@ -37,7 +37,7 @@ describe('CorvinaHost', () => {
                             'message', {
                             data: { ...args[0] },
                             source: iframeWindow,
-                            origin: iframeUrl,
+                            origin,
                         }), args[1]);
                     }
                 }
@@ -90,6 +90,7 @@ describe('CorvinaHost', () => {
 
     it('should initialize CorvinaHost and handle CORVINA_CONNECT_INIT message', () => {
         const iframe = document.createElement('iframe');
+        iframe.src = iframeUrl;
         iframe.id = 'corvina-app-connect-test';
         document.body.appendChild(iframe);
 
@@ -100,7 +101,7 @@ describe('CorvinaHost', () => {
 
         const event = new MessageEvent('message', {
             data: message,
-            origin: corvinaHostUrl,
+            origin: iframeUrl,
             source: iframe.contentWindow,
         });
 
@@ -133,6 +134,7 @@ describe('CorvinaHost', () => {
 
     it('should handle IFRAME_HREF_CHANGED message', () => {
         const iframe = document.createElement('iframe');
+        iframe.src = iframeUrl;
         iframe.id = 'corvina-app-connect-test';
         document.body.appendChild(iframe);
 
@@ -146,7 +148,7 @@ describe('CorvinaHost', () => {
 
         const event = new MessageEvent('message', {
             data: message,
-            origin: corvinaHostUrl,
+            origin: iframeUrl,
             source: iframe.contentWindow,
         });
 
@@ -227,8 +229,8 @@ describe('CorvinaHost', () => {
         iframe2.id = 'corvina-app-connect-test-2';
         document.body.appendChild(iframe2);
 
-        const { iframeWindow: iframeWindow1, mainWindowFromIFrame: mainWindowFromIFrame1 } = patchWindowObjects({ mainWindow: window, iframeWindow: iframe1.contentWindow! });
-        const { iframeWindow: iframeWindow2, mainWindowFromIFrame: mainWindowFromIFrame2 } = patchWindowObjects({ mainWindow: window, iframeWindow: iframe2.contentWindow! });
+        const { iframeWindow: iframeWindow1, mainWindowFromIFrame: mainWindowFromIFrame1 } = patchWindowObjects({ mainWindow: window, iframeWindow: iframe1.contentWindow!, origin: url1 });
+        const { iframeWindow: iframeWindow2, mainWindowFromIFrame: mainWindowFromIFrame2 } = patchWindowObjects({ mainWindow: window, iframeWindow: iframe2.contentWindow!, origin: url2 });
 
         const connect1 = await CorvinaConnect.create({
             corvinaHost: 'http://localhost',
@@ -270,7 +272,7 @@ describe('CorvinaHost', () => {
         iframe3.id = 'corvina-app-connect-test-3';
         document.body.appendChild(iframe3);
 
-        const { iframeWindow: iframeWindow3, mainWindowFromIFrame: mainWindowFromIFrame3 } = patchWindowObjects({ mainWindow: window, iframeWindow: iframe3.contentWindow! });
+        const { iframeWindow: iframeWindow3, mainWindowFromIFrame: mainWindowFromIFrame3 } = patchWindowObjects({ mainWindow: window, iframeWindow: iframe3.contentWindow!, origin: url1 });
 
         const connect3 = await CorvinaConnect.create({
             corvinaHost: 'http://localhost',
@@ -305,8 +307,8 @@ describe('CorvinaHost', () => {
 
     it('user preferences', async () => {
         const iframe = document.createElement('iframe');
-        iframe.src = 'http://iframe1';
-        iframe.id = 'corvina-app-user-pref-test';
+        iframe.src = iframeUrl;
+        iframe.id = 'corvina-app-connect-user-pref-test';
 
         document.body.appendChild(iframe);
 
@@ -342,6 +344,83 @@ describe('CorvinaHost', () => {
 
         document.body.removeChild(iframe);
     }, 10000);
+
+    describe('messages from windows that are not clients', () => {
+        const preferenceRequest = { type: MessageType.USER_PREFERENCE_GET_REQUEST, payload: { key: 'k' } };
+        let getPreference: jest.Mock;
+
+        beforeEach(() => {
+            getPreference = jest.fn(async () => ({ key: 'k', value: 'v' }));
+            corvinaHost.onUserPreferenceGetRequest(getPreference);
+        });
+
+        const appIframe = (id: string, src?: string): HTMLIFrameElement => {
+            const iframe = document.createElement('iframe');
+            iframe.id = id;
+            if (src) iframe.src = src;
+            document.body.appendChild(iframe);
+            return iframe;
+        };
+
+        it('answers an app iframe in the origin of its src', async () => {
+            const iframe = appIframe('corvina-app-connect-test', iframeUrl);
+            const reply = jest.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => {});
+
+            window.dispatchEvent(messageEvent(preferenceRequest, iframe.contentWindow!, iframeUrl));
+            await tick();
+
+            expect(getPreference).toHaveBeenCalledTimes(1);
+            expect(reply).toHaveBeenCalledTimes(1);
+            document.body.removeChild(iframe);
+        });
+
+        it('ignores an app iframe that posts from another origin than its src', async () => {
+            const iframe = appIframe('corvina-app-connect-test', iframeUrl);
+            const reply = jest.spyOn(iframe.contentWindow!, 'postMessage');
+
+            window.dispatchEvent(messageEvent(preferenceRequest, iframe.contentWindow!, 'http://evil'));
+            await tick();
+
+            expect(getPreference).not.toHaveBeenCalled();
+            expect(reply).not.toHaveBeenCalled();
+            document.body.removeChild(iframe);
+        });
+
+        it('ignores an iframe that is not an app (e.g. an iframe widget onto any URL)', async () => {
+            const iframe = appIframe('some-widget', 'http://evil');
+            const reply = jest.spyOn(iframe.contentWindow!, 'postMessage');
+
+            window.dispatchEvent(messageEvent(preferenceRequest, iframe.contentWindow!, 'http://evil'));
+            window.dispatchEvent(messageEvent({ type: MessageType.CORVINA_CONNECT_INIT, payload: {} }, iframe.contentWindow!, 'http://evil'));
+            await tick();
+
+            expect(getPreference).not.toHaveBeenCalled();
+            expect(reply).not.toHaveBeenCalled();
+            document.body.removeChild(iframe);
+        });
+
+        it('ignores a window outside the page (an opener or a popup)', async () => {
+            const navigate = jest.fn();
+            corvinaHost.onNavigate(navigate);
+            const other = { postMessage: jest.fn() } as unknown as Window;
+
+            window.dispatchEvent(messageEvent(preferenceRequest, other, 'http://evil'));
+            window.dispatchEvent(messageEvent({ type: MessageType.CORVINA_CONNECT_INIT, payload: {} }, other, 'http://evil'));
+            window.dispatchEvent(messageEvent({ type: MessageType.CORVINA_NAVIGATE, payload: { page: 'home' } }, other, 'http://evil'));
+            await tick();
+
+            expect(getPreference).not.toHaveBeenCalled();
+            expect(navigate).not.toHaveBeenCalled();
+            expect(other.postMessage).not.toHaveBeenCalled();
+        });
+
+        it('ignores this window posting from another origin', async () => {
+            window.dispatchEvent(messageEvent(preferenceRequest, window, 'http://evil'));
+            await tick();
+
+            expect(getPreference).not.toHaveBeenCalled();
+        });
+    });
 
     describe('client in the same window', () => {
         let restoreWindow: () => void;

@@ -2,6 +2,19 @@ import { CorvinaPages, IDisposable, IJwtApp, IJwtAppMap, IMessage, MessageType, 
 import { UrlWatcher } from "./hrefwatcher";
 import { ITheme } from "./ITheme";
 
+/** The id prefix of the iframes of the apps this host talks to. */
+const APP_IFRAME_ID_PREFIX = "corvina-app-connect-";
+
+/** The origin of `url`, relative to the page; `undefined` when it has none to compare (e.g. no `src`). */
+function originOf(url: string): string | undefined {
+  try {
+    const origin = new URL(url, window.location.href).origin;
+    return origin === "null" ? undefined : origin;
+  } catch {
+    return undefined;
+  }
+}
+
 export class CorvinaHost implements IDisposable {
   private _jwtApp: IJwtAppMap;
   private _username: string;
@@ -192,7 +205,7 @@ export class CorvinaHost implements IDisposable {
 
     // send a message to each iframe
     for (const iframe of iframes) {
-      if (iframe.id && iframe.id.startsWith("corvina-app-connect-")) {
+      if (iframe.id && iframe.id.startsWith(APP_IFRAME_ID_PREFIX)) {
         iframe.contentWindow?.postMessage(message, {
           targetOrigin: iframe.src,
         });
@@ -217,10 +230,35 @@ export class CorvinaHost implements IDisposable {
     }
   }
 
+  /**
+   * Whether a message comes from a client of this host: an app iframe of the page
+   * (id starting with `corvina-app-connect-`, the same iframes the host posts to) in the
+   * origin of its `src`, or a client in this same window and origin.
+   *
+   * Any other window that can post to this one — a page that opened it, a window it
+   * opened, an iframe of a dashboard widget onto an arbitrary URL — would otherwise get
+   * the context of the user and act on their behalf through the callbacks (navigation,
+   * transactions, user preferences that call the platform APIs with the user's token).
+   */
+  private isFromClient(event: MessageEvent<IMessage>): boolean {
+    if (!event.source) {
+      return false;
+    }
+    if (event.source === window) {
+      return event.origin === window.location.origin;
+    }
+    const appIframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[id^="${APP_IFRAME_ID_PREFIX}"]`);
+    const iframe = Array.from(appIframes).find((frame) => frame.contentWindow === event.source);
+    return !!iframe && event.origin === originOf(iframe.src);
+  }
+
   private async onMessage(event: MessageEvent<IMessage>) {
+    if (!this.isFromClient(event)) {
+      return;
+    }
     console.debug("CorvinaHost: onMessage", event.data);
 
-    switch (event.data.type) {
+    switch (event.data?.type) {
       case MessageType.CORVINA_CONNECT_INIT:
         this.onCorvinaConnectInit(event);
         break;

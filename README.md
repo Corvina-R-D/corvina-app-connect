@@ -127,6 +127,44 @@ These functions are asynchronous and return a promise. By default an error is th
 
 If the key is missing the value returned is `undefined`.
 
+## Tools for the AI assistant
+
+An app can publish tools for Corvina's AI assistant: the agent in the assistant panel, and agents outside the page (Claude, ChatGPT…) that reach Corvina through WebMCP. The app does not register them in its own page. It sends them to Corvina, which registers them next to its own tools and sends each call back to the app.
+
+```javascript
+import { CorvinaConnect } from "@corvina/corvina-app-connect";
+
+const connect = await CorvinaConnect.create({ corvinaHost: "/" });
+
+connect.publishTools(
+    [
+        {
+            name: "ota_list_recipes",
+            description: "Lists the recipes of the organization: name, latest version, modules.",
+            inputSchema: { type: "object", properties: { search: { type: "string" } } },
+            readOnly: true,
+            execute: async ({ search }, signal) => api.listRecipes({ search, signal }),
+        },
+    ],
+    { key: "recipes", section: "Recipes" }
+);
+```
+
+- Call `publishTools` with the complete list every time the page changes: the new list replaces the old one. An empty list withdraws the tools. `dispose()` withdraws them too.
+- A name has letters, digits and `_`, at most 64 characters, and starts with the app's prefix (`ota_`). The `inputSchema` is a JSON Schema with `type: "object"`. `readOnly: true` means the tool changes nothing.
+- `execute` returns a plain value: it goes to Corvina with `postMessage`, so functions and class instances with methods cannot be sent. A thrown error reaches the agent as the error of the call. `signal` aborts when Corvina cancels the call, for example when the user stops the agent.
+- The context tells Corvina where the user is: `key` identifies what is open (the assistant keeps one chat per key), `section` names the page, and `dirty: true` says that the page has changes the user did not save.
+
+On the Corvina side, `CorvinaHost` passes the tools on and runs the calls:
+
+```javascript
+host.onAppTools((origin, { tools, context }) => registry.setAppTools(origin, tools, context));
+const output = await host.callAppTool(origin, "ota_list_recipes", { search: "cnc" }, { signal, timeoutMs: 60000 });
+host.forgetAppTools(origin); // the app's iframe was removed
+```
+
+Only app iframes (id starting with `corvina-app-connect-`, in the origin of their `src`) can publish tools, and only the app a call went to can answer it. Every message carries `protocol: 1`; a message with another version is ignored.
+
 ## In-app purchases
 
 Credits are the unit of currency used within the Corvina platform for in-app purchases. Applications can use this library to authorize transactions involving credits. By integrating the provided interface, apps can process payments and manage credit-based transactions, ensuring a seamless user experience for purchasing services or features.

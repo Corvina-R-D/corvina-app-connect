@@ -2,6 +2,10 @@ export { MessageType, CorvinaPages, TransactionsAuthorizationDialogResponse, Tra
 export type { IDisposable, IMessage, IJwtApp, IJwtAppMap, PreauthorizedCreditTransactionInDTO, PreauthorizedCreditTransactionOutDTO } from './common'
 
 export { CorvinaHost } from './CorvinaHost'
+export type { AppToolsState, AppToolsListener, AppToolCallOptions } from './CorvinaHost'
+
+export { APP_TOOLS_PROTOCOL } from './appTools'
+export type { AppTool, AppToolDefinition, AppToolsContext, AppToolsSetPayload, AppToolCallPayload, AppToolResultPayload, AppToolCancelPayload } from './appTools'
 
 export { CorvinaConnect, CorvinaConnectEventType } from './CorvinaConnect'
 

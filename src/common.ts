@@ -34,6 +34,14 @@ export enum MessageType {
     USER_PREFERENCE_GET_RESPONSE = "USER_PREFERENCE_GET_RESPONSE",
     USER_PREFERENCE_SET_REQUEST = "USER_PREFERENCE_SET_REQUEST",
     USER_PREFERENCE_SET_RESPONSE = "USER_PREFERENCE_SET_RESPONSE",
+    /** App → host: the app's tools for the AI assistant (see appTools.ts). */
+    WEBMCP_TOOLS_SET = "WEBMCP_TOOLS_SET",
+    /** Host → app: run one of those tools. */
+    WEBMCP_TOOL_CALL = "WEBMCP_TOOL_CALL",
+    /** App → host: the outcome of a call. */
+    WEBMCP_TOOL_RESULT = "WEBMCP_TOOL_RESULT",
+    /** Host → app: stop a call. */
+    WEBMCP_TOOL_CANCEL = "WEBMCP_TOOL_CANCEL",
 }
 
 export enum CorvinaPages {

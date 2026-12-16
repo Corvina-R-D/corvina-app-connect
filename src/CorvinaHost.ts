@@ -1,9 +1,59 @@
 import { CorvinaPages, IDisposable, IJwtApp, IJwtAppMap, IMessage, MessageType, missingInitField } from "./common";
 import { UrlWatcher } from "./hrefwatcher";
 import { ITheme } from "./ITheme";
+import { AppHighlightPayload, AppPlanCommandPayload, AppPlanDecision, AppPlanDecisionPayload, AppPlanHistory, AppPlanHistoryPayload, AppPlanResult, AppPlanResultPayload, cleanPlanHistory, cleanPlanResult } from "./appPlans";
+import { APP_TOOLS_PROTOCOL, AppToolCallPayload, AppToolCancelPayload, AppToolDefinition, AppToolResultPayload, AppToolsContext, AppToolsSetPayload, cleanContext, errorText, invalidToolReason, toolDefinition } from "./appTools";
 
 /** The id prefix of the iframes of the apps this host talks to. */
 const APP_IFRAME_ID_PREFIX = "corvina-app-connect-";
+
+/** How long a tool call may take before the host gives up on it, by default. */
+const DEFAULT_TOOL_CALL_TIMEOUT_MS = 60000;
+
+/** The tools an app published, as the host passes them on. */
+export interface AppToolsState {
+  tools: AppToolDefinition[];
+  context: AppToolsContext;
+}
+
+/** Called with an app's origin and its tools, each time the app publishes them; an empty list means withdrawn. */
+export type AppToolsListener = (origin: string, state: AppToolsState) => void;
+
+export interface AppToolCallOptions {
+  /** Aborting it cancels the call in the app too. */
+  signal?: AbortSignal;
+  /** Default 60 seconds. 0 waits without limit. */
+  timeoutMs?: number;
+}
+
+interface PendingToolCall {
+  origin: string;
+  resolve(output: unknown): void;
+  reject(error: Error): void;
+}
+
+/** How long the app may take to answer a decision, an undo or a redo, by default. */
+const DEFAULT_PLAN_TIMEOUT_MS = 15000;
+
+/** Called with an app's origin and the state of one of its plans: answers, and plans the app dropped (`expired`). */
+export type AppPlanResultListener = (origin: string, result: AppPlanResult) => void;
+
+/** Called with an app's origin each time the app says what can be undone or redone. */
+export type AppPlanHistoryListener = (origin: string, history: AppPlanHistory) => void;
+
+export interface AppPlanRequestOptions {
+  /** Default 15 seconds. */
+  timeoutMs?: number;
+}
+
+interface PendingPlanRequest {
+  origin: string;
+  resolve(result: AppPlanResult): void;
+  reject(error: Error): void;
+}
+
+let toolCallCounter = 0;
+const newCallId = () => `${Date.now().toString(36)}-${++toolCallCounter}-${Math.random().toString(36).slice(2, 10)}`;
 
 /** The origin of `url`, relative to the page; `undefined` when it has none to compare (e.g. no `src`). */
 function originOf(url: string): string | undefined {
@@ -37,6 +87,14 @@ export class CorvinaHost implements IDisposable {
   private _onUserPreferenceGetRequestCallback: ((event: MessageEvent<IMessage>) => Promise<{key: string, value: string}>) | undefined;
   // a CorvinaConnect in this same window completed the handshake (an app rendered in the page, not in an iframe)
   private _hasSameWindowClient = false;
+  // the tools each app published, by origin, with the window to send their calls to
+  private _appTools = new Map<string, { state: AppToolsState; source: MessageEventSource }>();
+  private _appToolsListeners = new Set<AppToolsListener>();
+  private _pendingToolCalls = new Map<string, PendingToolCall>();
+  // decisions, undos and redos waiting for the app's answer, by origin and plan id
+  private _pendingPlanRequests = new Map<string, PendingPlanRequest>();
+  private _planResultListeners = new Set<AppPlanResultListener>();
+  private _planHistoryListeners = new Set<AppPlanHistoryListener>();
 
   private constructor({
     jwtApp,
@@ -74,6 +132,18 @@ export class CorvinaHost implements IDisposable {
 
   dispose() {
     window.removeEventListener("message", this._onMessageRef);
+    for (const call of Array.from(this._pendingToolCalls.values())) {
+      call.reject(new Error("CorvinaHost: disposed"));
+    }
+    this._pendingToolCalls.clear();
+    for (const request of Array.from(this._pendingPlanRequests.values())) {
+      request.reject(new Error("CorvinaHost: disposed"));
+    }
+    this._pendingPlanRequests.clear();
+    this._planResultListeners.clear();
+    this._planHistoryListeners.clear();
+    this._appTools.clear();
+    this._appToolsListeners.clear();
     this._urlWatcher?.dispose();
     this._urlWatcher = undefined;
   }
@@ -326,8 +396,266 @@ export class CorvinaHost implements IDisposable {
           }
         }
         break;
+      case MessageType.WEBMCP_TOOLS_SET:
+        this.onAppToolsSet(event);
+        break;
+      case MessageType.WEBMCP_TOOL_RESULT:
+        this.onAppToolResult(event);
+        break;
+      case MessageType.ASSISTANT_PLAN_RESULT:
+        this.receivePlanResult(event);
+        break;
+      case MessageType.ASSISTANT_PLAN_HISTORY:
+        this.receivePlanHistory(event);
+        break;
       default:
         break;
+    }
+  }
+
+  /**
+   * Calls `listener` with the tools of every app that published some, now and each time an app
+   * publishes again. Returns what stops the calls.
+   */
+  onAppTools(listener: AppToolsListener): IDisposable {
+    this._appToolsListeners.add(listener);
+    for (const [origin, { state }] of this._appTools) {
+      listener(origin, state);
+    }
+    return { dispose: () => this._appToolsListeners.delete(listener) };
+  }
+
+  /** The tools the app at `origin` published, if any. */
+  appTools(origin: string): AppToolsState | undefined {
+    return this._appTools.get(origin)?.state;
+  }
+
+  /**
+   * Forgets the tools of the app at `origin`, e.g. when its iframe is removed: an app that is gone
+   * cannot withdraw them itself. Its calls still running fail, and the listeners get an empty list.
+   */
+  forgetAppTools(origin: string) {
+    if (!this._appTools.delete(origin)) {
+      return;
+    }
+    // reject removes the call from the map itself
+    for (const call of Array.from(this._pendingToolCalls.values())) {
+      if (call.origin === origin) {
+        call.reject(new Error(`CorvinaHost: the app at ${origin} is gone`));
+      }
+    }
+    for (const [key, request] of Array.from(this._pendingPlanRequests)) {
+      if (request.origin === origin) {
+        request.reject(new Error(`CorvinaHost: the app at ${origin} is gone`));
+        this._pendingPlanRequests.delete(key);
+      }
+    }
+    this.notifyAppTools(origin, { tools: [], context: {} });
+  }
+
+  /**
+   * Tells the app at `origin` that the user accepted or blocked its plan `planId`, and resolves with the app's answer
+   * (see appPlans.ts). Call it only after a click of the user.
+   */
+  decideAppPlan(origin: string, planId: string, decision: AppPlanDecision, options?: AppPlanRequestOptions): Promise<AppPlanResult> {
+    const payload: AppPlanDecisionPayload = { protocol: APP_TOOLS_PROTOCOL, planId, decision };
+    return this.requestAppPlan(origin, planId, MessageType.ASSISTANT_PLAN_DECISION, payload, options);
+  }
+
+  /** Asks the app at `origin` to undo its plan `planId`; resolves with `undone`, or `failed` with the reason. */
+  undoAppPlan(origin: string, planId: string, options?: AppPlanRequestOptions): Promise<AppPlanResult> {
+    const payload: AppPlanCommandPayload = { protocol: APP_TOOLS_PROTOCOL, planId };
+    return this.requestAppPlan(origin, planId, MessageType.ASSISTANT_PLAN_UNDO, payload, options);
+  }
+
+  /** Asks the app at `origin` to apply again its plan `planId`; resolves with `applied`, or `failed` with the reason. */
+  redoAppPlan(origin: string, planId: string, options?: AppPlanRequestOptions): Promise<AppPlanResult> {
+    const payload: AppPlanCommandPayload = { protocol: APP_TOOLS_PROTOCOL, planId };
+    return this.requestAppPlan(origin, planId, MessageType.ASSISTANT_PLAN_REDO, payload, options);
+  }
+
+  /** Shows in the app at `origin` what a plan item changes, or stops with null. */
+  highlightInApp(origin: string, target: string | null) {
+    const app = this._appTools.get(origin);
+    if (!app) {
+      return;
+    }
+    const payload: AppHighlightPayload = { protocol: APP_TOOLS_PROTOCOL, target };
+    app.source.postMessage({ type: MessageType.ASSISTANT_HIGHLIGHT, payload } as IMessage, { targetOrigin: origin });
+  }
+
+  /** Calls `listener` with every plan result of the apps, also the ones nobody asked for (`expired`). */
+  onAppPlanResult(listener: AppPlanResultListener): IDisposable {
+    this._planResultListeners.add(listener);
+    return { dispose: () => this._planResultListeners.delete(listener) };
+  }
+
+  /** Calls `listener` each time an app says what can be undone or redone. */
+  onAppPlanHistory(listener: AppPlanHistoryListener): IDisposable {
+    this._planHistoryListeners.add(listener);
+    return { dispose: () => this._planHistoryListeners.delete(listener) };
+  }
+
+  private requestAppPlan(origin: string, planId: string, type: MessageType, payload: unknown, { timeoutMs = DEFAULT_PLAN_TIMEOUT_MS }: AppPlanRequestOptions = {}): Promise<AppPlanResult> {
+    // the plans come from the result of a tool, so the app has published tools and its window is known
+    const app = this._appTools.get(origin);
+    if (!app) {
+      return Promise.reject(new Error(`CorvinaHost: the app at ${origin} is not connected`));
+    }
+    const key = `${origin} ${planId}`;
+    // a second request on the same plan replaces the first, which can no longer be told apart from it
+    this._pendingPlanRequests.get(key)?.reject(new Error("CorvinaHost: replaced by a newer request on the same plan"));
+    return new Promise<AppPlanResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this._pendingPlanRequests.get(key) === request) {
+          this._pendingPlanRequests.delete(key);
+          reject(new Error(`CorvinaHost: the app at ${origin} did not answer about the plan ${planId} in ${timeoutMs} ms`));
+        }
+      }, timeoutMs);
+      const request: PendingPlanRequest = {
+        origin,
+        resolve: (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      };
+      this._pendingPlanRequests.set(key, request);
+      app.source.postMessage({ type, payload } as IMessage, { targetOrigin: origin });
+    });
+  }
+
+  /** Runs the tool `name` of the app at `origin` and resolves with its output; rejects with the app's error. */
+  callAppTool(origin: string, name: string, input: unknown, { signal, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS }: AppToolCallOptions = {}): Promise<unknown> {
+    const app = this._appTools.get(origin);
+    if (!app || !app.state.tools.some((tool) => tool.name === name)) {
+      return Promise.reject(new Error(`CorvinaHost: the app at ${origin} has no tool ${name}`));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new Error("CorvinaHost: the call was cancelled"));
+    }
+
+    const callId = newCallId();
+    return new Promise<unknown>((resolve, reject) => {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        const cancel: AppToolCancelPayload = { protocol: APP_TOOLS_PROTOCOL, callId };
+        app.source.postMessage({ type: MessageType.WEBMCP_TOOL_CANCEL, payload: cancel } as IMessage, { targetOrigin: origin });
+        finish(() => reject(new Error("CorvinaHost: the call was cancelled")));
+      };
+      const finish = (settle: () => void) => {
+        if (!this._pendingToolCalls.delete(callId)) {
+          return;
+        }
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort", onAbort);
+        settle();
+      };
+
+      this._pendingToolCalls.set(callId, {
+        origin,
+        resolve: (output) => finish(() => resolve(output)),
+        reject: (error) => finish(() => reject(error)),
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (timeoutMs) {
+        timeout = setTimeout(() => {
+          const cancel: AppToolCancelPayload = { protocol: APP_TOOLS_PROTOCOL, callId };
+          app.source.postMessage({ type: MessageType.WEBMCP_TOOL_CANCEL, payload: cancel } as IMessage, { targetOrigin: origin });
+          finish(() => reject(new Error(`CorvinaHost: ${name} did not answer in ${timeoutMs} ms`)));
+        }, timeoutMs);
+      }
+
+      const call: AppToolCallPayload = { protocol: APP_TOOLS_PROTOCOL, callId, name, input };
+      app.source.postMessage({ type: MessageType.WEBMCP_TOOL_CALL, payload: call } as IMessage, { targetOrigin: origin });
+    });
+  }
+
+  private onAppToolsSet(event: MessageEvent<IMessage>) {
+    const payload = event.data.payload as AppToolsSetPayload | undefined;
+    if (payload?.protocol !== APP_TOOLS_PROTOCOL || !Array.isArray(payload.tools) || !event.source) {
+      return;
+    }
+
+    // an invalid tool or a second one with the same name is left out, the others are kept
+    const tools: AppToolDefinition[] = [];
+    for (const tool of payload.tools) {
+      const reason = invalidToolReason(tool) ?? (tools.some((t) => t.name === tool.name) ? `tool ${tool.name} is published twice` : undefined);
+      if (reason) {
+        console.warn(`CorvinaHost: ${event.origin}: ${reason}`);
+        continue;
+      }
+      tools.push(toolDefinition(tool));
+    }
+
+    const state: AppToolsState = { tools, context: cleanContext(payload.context) };
+    this._appTools.set(event.origin, { state, source: event.source });
+    this.notifyAppTools(event.origin, state);
+  }
+
+  private onAppToolResult(event: MessageEvent<IMessage>) {
+    const payload = event.data.payload as AppToolResultPayload | undefined;
+    if (payload?.protocol !== APP_TOOLS_PROTOCOL) {
+      return;
+    }
+    const call = this._pendingToolCalls.get(payload.callId);
+    // only the app the call went to can answer it
+    if (!call || call.origin !== event.origin) {
+      return;
+    }
+    if (payload.ok) {
+      call.resolve(payload.output);
+    } else {
+      call.reject(new Error(payload.error || "the tool failed"));
+    }
+  }
+
+  private receivePlanResult(event: MessageEvent<IMessage>) {
+    const payload = event.data.payload as AppPlanResultPayload | undefined;
+    const result = payload?.protocol === APP_TOOLS_PROTOCOL ? cleanPlanResult(payload) : undefined;
+    if (!result) {
+      return;
+    }
+    const key = `${event.origin} ${result.planId}`;
+    const request = this._pendingPlanRequests.get(key);
+    if (request) {
+      this._pendingPlanRequests.delete(key);
+      request.resolve(result);
+    }
+    for (const listener of this._planResultListeners) {
+      try {
+        listener(event.origin, result);
+      } catch (error) {
+        console.error(`CorvinaHost: a plan result listener failed: ${errorText(error)}`);
+      }
+    }
+  }
+
+  private receivePlanHistory(event: MessageEvent<IMessage>) {
+    const payload = event.data.payload as AppPlanHistoryPayload | undefined;
+    const history = payload?.protocol === APP_TOOLS_PROTOCOL ? cleanPlanHistory(payload) : undefined;
+    if (!history) {
+      return;
+    }
+    for (const listener of this._planHistoryListeners) {
+      try {
+        listener(event.origin, history);
+      } catch (error) {
+        console.error(`CorvinaHost: a plan history listener failed: ${errorText(error)}`);
+      }
+    }
+  }
+
+  private notifyAppTools(origin: string, state: AppToolsState) {
+    for (const listener of this._appToolsListeners) {
+      try {
+        listener(origin, state);
+      } catch (error) {
+        console.error(`CorvinaHost: an app tools listener failed: ${errorText(error)}`);
+      }
     }
   }
 

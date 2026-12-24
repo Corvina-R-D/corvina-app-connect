@@ -113,10 +113,24 @@ export function cleanContext(context: unknown): AppToolsContext {
     return clean;
 }
 
-/** The message of an error, as the other side shows it to the agent. */
+/**
+ * The message of an error, as the other side shows it to the agent. It never throws: it runs while a failure is
+ * reported, and a value JSON cannot write (a BigInt, an object that contains itself) must not stop the report.
+ */
 export function errorText(error: unknown): string {
     if (error instanceof Error) {
         return error.message || error.name;
     }
-    return typeof error === "string" ? error : JSON.stringify(error) ?? String(error);
+    if (typeof error === "string") {
+        return error;
+    }
+    try {
+        return JSON.stringify(error) ?? String(error);
+    } catch {
+        try {
+            return String(error);
+        } catch {
+            return "the tool failed";
+        }
+    }
 }

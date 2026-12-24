@@ -28,6 +28,8 @@ export interface AppToolCallOptions {
 
 interface PendingToolCall {
   origin: string;
+  /** The window the call went to: only it can answer. */
+  source: MessageEventSource;
   resolve(output: unknown): void;
   reject(error: Error): void;
 }
@@ -48,6 +50,8 @@ export interface AppPlanRequestOptions {
 
 interface PendingPlanRequest {
   origin: string;
+  /** The window the request went to: only it can answer. */
+  source: MessageEventSource;
   resolve(result: AppPlanResult): void;
   reject(error: Error): void;
 }
@@ -87,7 +91,8 @@ export class CorvinaHost implements IDisposable {
   private _onUserPreferenceGetRequestCallback: ((event: MessageEvent<IMessage>) => Promise<{key: string, value: string}>) | undefined;
   // a CorvinaConnect in this same window completed the handshake (an app rendered in the page, not in an iframe)
   private _hasSameWindowClient = false;
-  // the tools each app published, by origin, with the window to send their calls to
+  // the tools each app published, by origin, with the window to send their calls to. When two windows of the same
+  // origin publish, the last one is used (see onAppToolsSet)
   private _appTools = new Map<string, { state: AppToolsState; source: MessageEventSource }>();
   private _appToolsListeners = new Set<AppToolsListener>();
   private _pendingToolCalls = new Map<string, PendingToolCall>();
@@ -503,8 +508,10 @@ export class CorvinaHost implements IDisposable {
       return Promise.reject(new Error(`CorvinaHost: the app at ${origin} is not connected`));
     }
     const key = `${origin} ${planId}`;
-    // a second request on the same plan replaces the first, which can no longer be told apart from it
-    this._pendingPlanRequests.get(key)?.reject(new Error("CorvinaHost: replaced by a newer request on the same plan"));
+    // the answers carry no request id, so a second request could get the answer of the first; and the app would run both
+    if (this._pendingPlanRequests.has(key)) {
+      return Promise.reject(new Error(`CorvinaHost: a request on the plan ${planId} is still waiting for the app's answer`));
+    }
     return new Promise<AppPlanResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this._pendingPlanRequests.get(key) === request) {
@@ -514,6 +521,7 @@ export class CorvinaHost implements IDisposable {
       }, timeoutMs);
       const request: PendingPlanRequest = {
         origin,
+        source: app.source,
         resolve: (result) => {
           clearTimeout(timer);
           resolve(result);
@@ -524,7 +532,12 @@ export class CorvinaHost implements IDisposable {
         },
       };
       this._pendingPlanRequests.set(key, request);
-      app.source.postMessage({ type, payload } as IMessage, { targetOrigin: origin });
+      try {
+        app.source.postMessage({ type, payload } as IMessage, { targetOrigin: origin });
+      } catch (error) {
+        this._pendingPlanRequests.delete(key);
+        request.reject(new Error(`CorvinaHost: the request on the plan ${planId} cannot be sent: ${errorText(error)}`));
+      }
     });
   }
 
@@ -557,6 +570,7 @@ export class CorvinaHost implements IDisposable {
 
       this._pendingToolCalls.set(callId, {
         origin,
+        source: app.source,
         resolve: (output) => finish(() => resolve(output)),
         reject: (error) => finish(() => reject(error)),
       });
@@ -570,7 +584,12 @@ export class CorvinaHost implements IDisposable {
       }
 
       const call: AppToolCallPayload = { protocol: APP_TOOLS_PROTOCOL, callId, name, input };
-      app.source.postMessage({ type: MessageType.WEBMCP_TOOL_CALL, payload: call } as IMessage, { targetOrigin: origin });
+      try {
+        app.source.postMessage({ type: MessageType.WEBMCP_TOOL_CALL, payload: call } as IMessage, { targetOrigin: origin });
+      } catch (error) {
+        // e.g. an input that cannot be copied to the app: nothing was sent, so nothing waits
+        finish(() => reject(new Error(`CorvinaHost: the call to ${name} cannot be sent: ${errorText(error)}`)));
+      }
     });
   }
 
@@ -591,6 +610,12 @@ export class CorvinaHost implements IDisposable {
       tools.push(toolDefinition(tool));
     }
 
+    // Two windows of the same origin share one entry: the last that published tools is used. An empty list from
+    // another window does not withdraw the tools of the window in use, e.g. a second iframe of the app that has none.
+    const current = this._appTools.get(event.origin);
+    if (current && current.source !== event.source && !tools.length) {
+      return;
+    }
     const state: AppToolsState = { tools, context: cleanContext(payload.context) };
     this._appTools.set(event.origin, { state, source: event.source });
     this.notifyAppTools(event.origin, state);
@@ -602,8 +627,8 @@ export class CorvinaHost implements IDisposable {
       return;
     }
     const call = this._pendingToolCalls.get(payload.callId);
-    // only the app the call went to can answer it
-    if (!call || call.origin !== event.origin) {
+    // only the window the call went to can answer it
+    if (!call || call.origin !== event.origin || call.source !== event.source) {
       return;
     }
     if (payload.ok) {
@@ -619,9 +644,13 @@ export class CorvinaHost implements IDisposable {
     if (!result) {
       return;
     }
+    // only the window that published the tools proposes plans and answers about them
+    if (!this.fromAppInUse(event)) {
+      return;
+    }
     const key = `${event.origin} ${result.planId}`;
     const request = this._pendingPlanRequests.get(key);
-    if (request) {
+    if (request && request.source === event.source) {
       this._pendingPlanRequests.delete(key);
       request.resolve(result);
     }
@@ -637,7 +666,7 @@ export class CorvinaHost implements IDisposable {
   private receivePlanHistory(event: MessageEvent<IMessage>) {
     const payload = event.data.payload as AppPlanHistoryPayload | undefined;
     const history = payload?.protocol === APP_TOOLS_PROTOCOL ? cleanPlanHistory(payload) : undefined;
-    if (!history) {
+    if (!history || !this.fromAppInUse(event)) {
       return;
     }
     for (const listener of this._planHistoryListeners) {
@@ -647,6 +676,12 @@ export class CorvinaHost implements IDisposable {
         console.error(`CorvinaHost: a plan history listener failed: ${errorText(error)}`);
       }
     }
+  }
+
+  /** True when the message comes from the window whose tools are in use for its origin. */
+  private fromAppInUse(event: MessageEvent<IMessage>): boolean {
+    const app = this._appTools.get(event.origin);
+    return !!app && !!event.source && app.source === event.source;
   }
 
   private notifyAppTools(origin: string, state: AppToolsState) {

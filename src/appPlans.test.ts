@@ -199,4 +199,44 @@ describe('plans of the apps for the AI assistant', () => {
             warnings: [],
         });
     });
+
+    it('refuses a second request on a plan while the first waits, so that the app does not run both', async () => {
+        let finish: (value: any) => void = () => undefined;
+        const app = handlers({ decide: jest.fn(() => new Promise((resolve) => (finish = resolve))) });
+        connect.handlePlans(app);
+        connect.publishTools([proposeTool()]);
+        await tick();
+
+        const first = host.decideAppPlan(iframeUrl, 'p1', 'accept');
+        await expect(host.decideAppPlan(iframeUrl, 'p1', 'accept')).rejects.toThrow(/still waiting/);
+        await tick();
+        finish({ planId: 'p1', status: 'applied' });
+
+        await expect(first).resolves.toEqual({ planId: 'p1', status: 'applied' });
+        expect(app.decide).toHaveBeenCalledTimes(1);
+        await expect(host.undoAppPlan(iframeUrl, 'p1')).resolves.toEqual({ planId: 'p1', status: 'undone' });
+    });
+
+    it('ignores a plan result and a history sent by another window of the same origin', async () => {
+        connect.handlePlans(handlers({ decide: () => new Promise(() => undefined) }));
+        connect.publishTools([proposeTool()]);
+        await tick();
+        const other = document.createElement('iframe');
+        other.src = `${iframeUrl}/widget`;
+        other.id = 'corvina-app-connect-ota-widget';
+        document.body.appendChild(other);
+        const results = jest.fn();
+        const history = jest.fn();
+        host.onAppPlanResult(results);
+        host.onAppPlanHistory(history);
+
+        const request = host.decideAppPlan(iframeUrl, 'p1', 'accept', { timeoutMs: 50 });
+        window.dispatchEvent(messageEvent({ type: MessageType.ASSISTANT_PLAN_RESULT, payload: { protocol: 1, planId: 'p1', status: 'applied' } }, other.contentWindow!, iframeUrl));
+        window.dispatchEvent(messageEvent({ type: MessageType.ASSISTANT_PLAN_HISTORY, payload: { protocol: 1, canUndo: true, canRedo: false } }, other.contentWindow!, iframeUrl));
+
+        await expect(request).rejects.toThrow(/did not answer/);
+        expect(results).not.toHaveBeenCalled();
+        expect(history).not.toHaveBeenCalled();
+        document.body.removeChild(other);
+    });
 });

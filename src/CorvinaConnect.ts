@@ -403,14 +403,15 @@ export class CorvinaConnect implements IDisposable {
             names.add(tool.name);
         }
 
-        this._tools = new Map(tools.map((tool) => [tool.name, tool]));
-
         const payload: AppToolsSetPayload = {
             protocol: APP_TOOLS_PROTOCOL,
             tools: tools.map(toolDefinition),
             context: cleanContext(context),
         };
+        // sent first: when it cannot be sent (e.g. a function in an inputSchema), the host keeps the tools published
+        // before, and so does the app
         this._corvinaHostWindow.postMessage({ type: MessageType.WEBMCP_TOOLS_SET, payload } as IMessage, this._corvinaHost);
+        this._tools = new Map(tools.map((tool) => [tool.name, tool]));
     }
 
     private async onToolCall(call: AppToolCallPayload) {

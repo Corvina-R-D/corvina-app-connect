@@ -150,7 +150,7 @@ connect.publishTools(
 );
 ```
 
-- Call `publishTools` with the complete list every time the page changes: the new list replaces the old one. An empty list withdraws the tools. `dispose()` withdraws them too.
+- Call `publishTools` with the complete list every time the page changes: the new list replaces the old one. An empty list withdraws the tools. `dispose()` withdraws them too. When the list cannot be sent (for example a function in an `inputSchema`), `publishTools` throws and the tools published before stay in use, in the app and in Corvina.
 - A name has letters, digits and `_`, at most 64 characters, and starts with the app's prefix (`ota_`). The `inputSchema` is a JSON Schema with `type: "object"`. `readOnly: true` means the tool changes nothing.
 - `execute` returns a plain value: it goes to Corvina with `postMessage`, so functions and class instances with methods cannot be sent. A thrown error reaches the agent as the error of the call. `signal` aborts when Corvina cancels the call, for example when the user stops the agent.
 - The context tells Corvina where the user is: `key` identifies what is open (the assistant keeps one chat per key), `section` names the page, and `dirty: true` says that the page has changes the user did not save.
@@ -163,7 +163,9 @@ const output = await host.callAppTool(origin, "ota_list_recipes", { search: "cnc
 host.forgetAppTools(origin); // the app's iframe was removed
 ```
 
-Only app iframes (id starting with `corvina-app-connect-`, in the origin of their `src`) can publish tools, and only the app a call went to can answer it. Every message carries `protocol: 1`; a message with another version is ignored.
+Only app iframes (id starting with `corvina-app-connect-`, in the origin of their `src`) can publish tools, and only the window a call went to can answer it. Every message carries `protocol: 1`; a message with another version is ignored.
+
+Corvina keeps one list of tools per origin. When two iframes of the same origin publish tools, Corvina uses the last one that published: its calls, plans and answers go to that window only, and an empty list from the other iframe does not withdraw its tools. An app should publish tools from one iframe only, usually its page.
 
 ### Plans
 
@@ -215,6 +217,8 @@ host.onAppPlanHistory((origin, { canUndo, canRedo, reason }) => { /* enable the 
 ```
 
 The messages are `ASSISTANT_PLAN_DECISION`, `ASSISTANT_PLAN_UNDO`, `ASSISTANT_PLAN_REDO` and `ASSISTANT_HIGHLIGHT` (Corvina → app), `ASSISTANT_PLAN_RESULT` and `ASSISTANT_PLAN_HISTORY` (app → Corvina), all with `protocol: 1`.
+
+The answers of the app carry no request id, so Corvina sends one request at a time for each plan: `decideAppPlan`, `undoAppPlan` and `redoAppPlan` reject while a request on the same plan waits for the app's answer. Wait for the answer before the next request on the same plan.
 
 ## In-app purchases
 

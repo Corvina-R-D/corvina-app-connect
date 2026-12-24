@@ -259,4 +259,74 @@ describe('app tools for the AI assistant', () => {
 
         await expect(call).rejects.toThrow(/did not answer/);
     });
+
+    /** A second iframe of the same app, at the same origin: e.g. a widget of the app beside its page. */
+    const sameOriginIframe = () => {
+        const other = document.createElement('iframe');
+        other.src = `${iframeUrl}/widget`;
+        other.id = 'corvina-app-connect-ota-widget';
+        document.body.appendChild(other);
+        return other;
+    };
+
+    it('ignores a result from another window of the same origin, and accepts the one the call went to', async () => {
+        connect.publishTools([tool('ota_slow', () => new Promise(() => undefined))]);
+        await tick();
+        const posted = jest.spyOn(iframe.contentWindow!, 'postMessage');
+        const other = sameOriginIframe();
+
+        const call = host.callAppTool(iframeUrl, 'ota_slow', {}, { timeoutMs: 100 });
+        const callId = (posted.mock.calls[0][0] as any).payload.callId;
+        const result = (output: string) => ({ type: MessageType.WEBMCP_TOOL_RESULT, payload: { protocol: 1, callId, ok: true, output } });
+        window.dispatchEvent(messageEvent(result('forged'), other.contentWindow!, iframeUrl));
+        window.dispatchEvent(messageEvent(result('real'), iframe.contentWindow!, iframeUrl));
+
+        await expect(call).resolves.toBe('real');
+        document.body.removeChild(other);
+    });
+
+    it('keeps the tools in use when another window of the same origin sends an empty list', async () => {
+        connect.publishTools([tool('ota_list', async () => 'ok')]);
+        await tick();
+        const other = sameOriginIframe();
+
+        window.dispatchEvent(messageEvent({ type: MessageType.WEBMCP_TOOLS_SET, payload: { protocol: 1, tools: [], context: {} } }, other.contentWindow!, iframeUrl));
+
+        expect(host.appTools(iframeUrl)?.tools.map((t) => t.name)).toEqual(['ota_list']);
+        await expect(host.callAppTool(iframeUrl, 'ota_list', {})).resolves.toBe('ok');
+        document.body.removeChild(other);
+    });
+
+    it('rejects at once, and forgets, a call whose input cannot be sent to the app', async () => {
+        connect.publishTools([tool('ota_list', async () => 'ok')]);
+        await tick();
+
+        await expect(host.callAppTool(iframeUrl, 'ota_list', { run: () => undefined }, { timeoutMs: 0 })).rejects.toThrow(/cannot be sent/);
+        expect((host as any)._pendingToolCalls.size).toBe(0);
+    });
+
+    it('keeps the tools published before when the new list cannot be sent', async () => {
+        connect.publishTools([tool('ota_list', async () => 'old')]);
+        await tick();
+        const broken = { ...tool('ota_list', async () => 'new'), inputSchema: { type: 'object', default: () => undefined } } as unknown as AppTool;
+
+        expect(() => connect.publishTools([broken])).toThrow();
+        await tick();
+
+        expect(host.appTools(iframeUrl)?.tools[0].inputSchema).toEqual({ type: 'object', properties: {} });
+        await expect(host.callAppTool(iframeUrl, 'ota_list', {})).resolves.toBe('old');
+    });
+
+    it('sends the failure of a tool that rejects with a value JSON cannot write', async () => {
+        const circular: any = {};
+        circular.self = circular;
+        connect.publishTools([
+            tool('ota_bigint', () => Promise.reject(BigInt(1))),
+            tool('ota_circular', () => Promise.reject(circular)),
+        ]);
+        await tick();
+
+        await expect(host.callAppTool(iframeUrl, 'ota_bigint', {}, { timeoutMs: 100 })).rejects.toThrow('1');
+        await expect(host.callAppTool(iframeUrl, 'ota_circular', {}, { timeoutMs: 100 })).rejects.toThrow('[object Object]');
+    });
 });

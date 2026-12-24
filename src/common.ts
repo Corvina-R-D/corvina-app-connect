@@ -34,6 +34,26 @@ export enum MessageType {
     USER_PREFERENCE_GET_RESPONSE = "USER_PREFERENCE_GET_RESPONSE",
     USER_PREFERENCE_SET_REQUEST = "USER_PREFERENCE_SET_REQUEST",
     USER_PREFERENCE_SET_RESPONSE = "USER_PREFERENCE_SET_RESPONSE",
+    /** App → host: the app's tools for the AI assistant (see appTools.ts). */
+    WEBMCP_TOOLS_SET = "WEBMCP_TOOLS_SET",
+    /** Host → app: run one of those tools. */
+    WEBMCP_TOOL_CALL = "WEBMCP_TOOL_CALL",
+    /** App → host: the outcome of a call. */
+    WEBMCP_TOOL_RESULT = "WEBMCP_TOOL_RESULT",
+    /** Host → app: stop a call. */
+    WEBMCP_TOOL_CANCEL = "WEBMCP_TOOL_CANCEL",
+    /** Host → app: the user accepted or blocked a plan the app proposed (see appPlans.ts). */
+    ASSISTANT_PLAN_DECISION = "ASSISTANT_PLAN_DECISION",
+    /** Host → app: the user undid a plan. */
+    ASSISTANT_PLAN_UNDO = "ASSISTANT_PLAN_UNDO",
+    /** Host → app: the user redid a plan. */
+    ASSISTANT_PLAN_REDO = "ASSISTANT_PLAN_REDO",
+    /** App → host: the state of a plan after a decision, an undo or a redo, or when the app drops it. */
+    ASSISTANT_PLAN_RESULT = "ASSISTANT_PLAN_RESULT",
+    /** App → host: whether a plan can be undone or redone now. */
+    ASSISTANT_PLAN_HISTORY = "ASSISTANT_PLAN_HISTORY",
+    /** Host → app: show what a plan item changes, or stop. */
+    ASSISTANT_HIGHLIGHT = "ASSISTANT_HIGHLIGHT",
 }
 
 export enum CorvinaPages {

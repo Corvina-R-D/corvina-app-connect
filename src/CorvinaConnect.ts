@@ -1,6 +1,8 @@
 import { IDisposable, IMessage, MessageType, CorvinaPages, PreauthorizedCreditTransactionInDTO, TransactionsAuthorizationDialogResponse, missingInitField } from "./common";
 import { UrlWatcher } from "./hrefwatcher";
 import { ITheme } from "./ITheme";
+import { AppHighlightPayload, AppPlanCommandPayload, AppPlanDecisionPayload, AppPlanHandlers, AppPlanHistory, AppPlanHistoryPayload, AppPlanResult, AppPlanResultPayload, cleanPlanHistory, cleanPlanResult } from "./appPlans";
+import { APP_TOOLS_PROTOCOL, AppTool, AppToolCallPayload, AppToolCancelPayload, AppToolResultPayload, AppToolsContext, AppToolsSetPayload, cleanContext, errorText, invalidToolReason, toolDefinition } from "./appTools";
 
 
 export enum CorvinaConnectEventType {
@@ -103,6 +105,12 @@ export class CorvinaConnect implements IDisposable {
     private static _instance: CorvinaConnect | undefined;
     private static _pendingInstance: Promise<CorvinaConnect> | undefined;
     private _window: Window;
+    /** The tools published with publishTools, by name. */
+    private _tools = new Map<string, AppTool>();
+    /** The calls still running, by callId, to stop them when the host cancels. */
+    private _toolCalls = new Map<string, AbortController>();
+    /** What the app does with the decisions on its plans (handlePlans). */
+    private _planHandlers: AppPlanHandlers | undefined;
 
     public constructor({ jwt, username, organizationId, organizationResourceId, corvinaHost, corvinaDomain, theme, brandName, defaultStandardTime, currentWindow, corvinaHostWindow }: { jwt: string, username: string, organizationId: string, organizationResourceId: string, corvinaHost: string, corvinaDomain: string, theme?: ITheme, brandName: string, defaultStandardTime: any, currentWindow ?: Window, corvinaHostWindow: Window }) {
 
@@ -150,6 +158,15 @@ export class CorvinaConnect implements IDisposable {
     }
 
     dispose() {
+        // the host must not keep calling tools of an app that is gone
+        if (this._tools.size) {
+            this.publishTools([]);
+        }
+        for (const controller of this._toolCalls.values()) {
+            controller.abort();
+        }
+        this._toolCalls.clear();
+        this._planHandlers = undefined;
         this._window.removeEventListener("message", this._onMessageRef);
         this._urlWatcher?.dispose();
         this._urlWatcher = undefined;
@@ -229,6 +246,24 @@ export class CorvinaConnect implements IDisposable {
                 break;
             case MessageType.USER_PREFERENCE_SET_RESPONSE:
                 this.onUserPreferenceSetResponse(event);
+                break;
+            case MessageType.WEBMCP_TOOL_CALL:
+                void this.onToolCall(event.data.payload);
+                break;
+            case MessageType.WEBMCP_TOOL_CANCEL:
+                this.onToolCancel(event.data.payload);
+                break;
+            case MessageType.ASSISTANT_PLAN_DECISION:
+                void this.onPlanDecision(event.data.payload);
+                break;
+            case MessageType.ASSISTANT_PLAN_UNDO:
+                void this.onPlanCommand(event.data.payload, "undo");
+                break;
+            case MessageType.ASSISTANT_PLAN_REDO:
+                void this.onPlanCommand(event.data.payload, "redo");
+                break;
+            case MessageType.ASSISTANT_HIGHLIGHT:
+                this.onHighlight(event.data.payload);
                 break;
             default:
                 break;
@@ -347,6 +382,156 @@ export class CorvinaConnect implements IDisposable {
             }
         } as IMessage
         this._corvinaHostWindow.postMessage(message, this._corvinaHost);
+    }
+
+    /**
+     * Publishes the app's tools for Corvina's AI assistant, replacing the ones published before:
+     * send the complete list every time the page changes, and an empty list to withdraw them.
+     * The host registers them for the agents and sends each call here; `context` says where the
+     * user is. A tool that is not valid throws, and nothing is published.
+     */
+    public publishTools(tools: AppTool[], context: AppToolsContext = {}) {
+        const names = new Set<string>();
+        for (const tool of tools) {
+            const reason = invalidToolReason(tool);
+            if (reason) {
+                throw new Error(`CorvinaConnect: ${reason}`);
+            }
+            if (names.has(tool.name)) {
+                throw new Error(`CorvinaConnect: tool ${tool.name} is published twice`);
+            }
+            names.add(tool.name);
+        }
+
+        const payload: AppToolsSetPayload = {
+            protocol: APP_TOOLS_PROTOCOL,
+            tools: tools.map(toolDefinition),
+            context: cleanContext(context),
+        };
+        // sent first: when it cannot be sent (e.g. a function in an inputSchema), the host keeps the tools published
+        // before, and so does the app
+        this._corvinaHostWindow.postMessage({ type: MessageType.WEBMCP_TOOLS_SET, payload } as IMessage, this._corvinaHost);
+        this._tools = new Map(tools.map((tool) => [tool.name, tool]));
+    }
+
+    private async onToolCall(call: AppToolCallPayload) {
+        if (call?.protocol !== APP_TOOLS_PROTOCOL || typeof call.callId !== "string") {
+            return;
+        }
+
+        const reply = (result: Omit<AppToolResultPayload, "protocol" | "callId">) => {
+            const payload: AppToolResultPayload = { protocol: APP_TOOLS_PROTOCOL, callId: call.callId, ...result };
+            try {
+                this._corvinaHostWindow.postMessage({ type: MessageType.WEBMCP_TOOL_RESULT, payload } as IMessage, this._corvinaHost);
+            } catch (error) {
+                // postMessage cannot copy the output (e.g. it holds a function): report that instead
+                const failed: AppToolResultPayload = { protocol: APP_TOOLS_PROTOCOL, callId: call.callId, ok: false, error: `the result of ${call.name} cannot be sent: ${errorText(error)}` };
+                this._corvinaHostWindow.postMessage({ type: MessageType.WEBMCP_TOOL_RESULT, payload: failed } as IMessage, this._corvinaHost);
+            }
+        };
+
+        const tool = this._tools.get(call.name);
+        if (!tool) {
+            reply({ ok: false, error: `the app has no tool ${call.name} now` });
+            return;
+        }
+
+        const controller = new AbortController();
+        this._toolCalls.set(call.callId, controller);
+        try {
+            const output = await tool.execute(call.input ?? {}, controller.signal);
+            if (!controller.signal.aborted) {
+                reply({ ok: true, output });
+            }
+        } catch (error) {
+            if (!controller.signal.aborted) {
+                reply({ ok: false, error: errorText(error) });
+            }
+        } finally {
+            this._toolCalls.delete(call.callId);
+        }
+    }
+
+    private onToolCancel(cancel: AppToolCancelPayload) {
+        if (cancel?.protocol !== APP_TOOLS_PROTOCOL) {
+            return;
+        }
+        this._toolCalls.get(cancel.callId)?.abort();
+    }
+
+    /**
+     * Sets what the app does when the user accepts, blocks, undoes or redoes one of its plans in Corvina's assistant
+     * panel (see appPlans.ts); undefined removes it. A tool proposes a plan by returning `planProposal(...)`.
+     */
+    public handlePlans(handlers: AppPlanHandlers | undefined) {
+        this._planHandlers = handlers;
+    }
+
+    /** Tells the host that the app dropped a plan without a decision (`expired`), e.g. because the user changed the draft. */
+    public sendPlanResult(result: AppPlanResult) {
+        const clean = cleanPlanResult(result);
+        if (!clean) {
+            throw new Error(`CorvinaConnect: invalid plan result ${JSON.stringify(result)}`);
+        }
+        this.postPlanResult(clean);
+    }
+
+    /** Tells the host whether a plan can be undone or redone now, so the panel enables its buttons. */
+    public publishPlanHistory(history: AppPlanHistory) {
+        const clean = cleanPlanHistory(history);
+        if (!clean) {
+            throw new Error(`CorvinaConnect: invalid plan history ${JSON.stringify(history)}`);
+        }
+        const payload: AppPlanHistoryPayload = { protocol: APP_TOOLS_PROTOCOL, ...clean };
+        this._corvinaHostWindow.postMessage({ type: MessageType.ASSISTANT_PLAN_HISTORY, payload } as IMessage, this._corvinaHost);
+    }
+
+    private postPlanResult(result: AppPlanResult) {
+        const payload: AppPlanResultPayload = { protocol: APP_TOOLS_PROTOCOL, ...result };
+        this._corvinaHostWindow.postMessage({ type: MessageType.ASSISTANT_PLAN_RESULT, payload } as IMessage, this._corvinaHost);
+    }
+
+    /** Runs a handler and answers with its result; a missing handler, an error or a result that is not valid is `failed`. */
+    private async answerPlan(planId: string, run: (handlers: AppPlanHandlers) => AppPlanResult | Promise<AppPlanResult>) {
+        let result: AppPlanResult;
+        try {
+            if (!this._planHandlers) {
+                throw new Error("the app does not handle plans now");
+            }
+            const answer = cleanPlanResult(await run(this._planHandlers));
+            if (!answer || answer.planId !== planId) {
+                throw new Error(`the app gave no valid result for the plan ${planId}`);
+            }
+            result = answer;
+        } catch (error) {
+            result = { planId, status: "failed", reason: errorText(error) };
+        }
+        this.postPlanResult(result);
+    }
+
+    private async onPlanDecision(payload: AppPlanDecisionPayload) {
+        if (payload?.protocol !== APP_TOOLS_PROTOCOL || typeof payload.planId !== "string" || (payload.decision !== "accept" && payload.decision !== "block")) {
+            return;
+        }
+        await this.answerPlan(payload.planId, (handlers) => handlers.decide(payload.planId, payload.decision));
+    }
+
+    private async onPlanCommand(payload: AppPlanCommandPayload, command: "undo" | "redo") {
+        if (payload?.protocol !== APP_TOOLS_PROTOCOL || typeof payload.planId !== "string") {
+            return;
+        }
+        await this.answerPlan(payload.planId, (handlers) => handlers[command](payload.planId));
+    }
+
+    private onHighlight(payload: AppHighlightPayload) {
+        if (payload?.protocol !== APP_TOOLS_PROTOCOL || (payload.target !== null && typeof payload.target !== "string")) {
+            return;
+        }
+        try {
+            this._planHandlers?.highlight?.(payload.target);
+        } catch (error) {
+            console.error(`CorvinaConnect: highlight failed: ${errorText(error)}`);
+        }
     }
 
     static async create({ corvinaHost, currentWindow, corvinaHostWindow, timeoutMs }: { corvinaHost: string, currentWindow?: Window, corvinaHostWindow?: Window, timeoutMs?: number }): Promise<CorvinaConnect> {
